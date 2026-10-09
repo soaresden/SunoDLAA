@@ -5,7 +5,7 @@
    as the site itself, with your own session. */
 (function () {
   'use strict';
-  var VERSION = '2.6.0';
+  var VERSION = '2.7.0';
   if (window.__sdlSkin) { window.__sdlSkin.toggle(); return; }
   // Not on suno.com: go there (click the bookmark again to open the player).
   if (!/(^|\.)suno\.com$/.test(location.hostname)) { location.href = 'https://suno.com/'; return; }
@@ -29,7 +29,7 @@
   function fdate(iso, time) { if (!iso) return ''; var d = new Date(iso); if (isNaN(d)) return ''; return d.toLocaleDateString(LOC, { day: 'numeric', month: 'short', year: 'numeric' }) + (time ? ' ' + d.toLocaleTimeString(LOC, { hour: '2-digit', minute: '2-digit' }) : ''); }
   var LS = {
     get: function (k, d) { try { var v = localStorage.getItem('sdl_' + k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
-    set: function (k, v) { try { localStorage.setItem('sdl_' + k, JSON.stringify(v, function (key, val) { return key === 'ws' && this && this.id && this.title !== undefined ? undefined : key === 'no' ? undefined : val; })); } catch (e) {} }
+    set: function (k, v) { try { localStorage.setItem('sdl_' + k, JSON.stringify(v, function (key, val) { return key === 'ws' && this && this.id && this.title !== undefined ? undefined : key === 'no' || key === '_i' || key === '_p' ? undefined : val; })); } catch (e) {} }
   };
   // F12 > Console, filter "SUNODLAA": every step of the overlay.
   var log = function () { try { console.log.apply(console, ['%c[SUNODLAA]', 'color:#ff4f8b;font-weight:bold'].concat([].slice.call(arguments))); } catch (e) {} };
@@ -82,7 +82,7 @@
 
   /* ================================================================ library (cached in this browser) */
   var S = {
-    ws: LS.get('ws', []), clips: LS.get('clips', {}), markers: LS.get('markers', {}),
+    ws: LS.get('ws', []), clips: LS.get('clips', {}), markers: LS.get('markers', {}), pins: LS.get('pins', {}),
     cur: LS.get('cur', null) || '__all__', wsQ: '', tQ: '', filter: 'all', wsSort: LS.get('wsSort', 'recent'),
     queue: [], idx: -1, shuffle: LS.get('shuffle', false), repeat: LS.get('repeat', 'off'),
     playing: null, loading: false, lyr: null, showLyr: LS.get('showLyr', false), karaoke: false,
@@ -116,6 +116,12 @@
     return null;
   }
   function isMine(c) { return !!wsOf(c.id); }
+  // Pinned tracks are per workspace (Suno shows them on top of it).
+  function isPinned(c, w) { w = w || c.ws || wsOf(c.id); return !!w && (S.pins[w.id] || []).indexOf(c.id) >= 0; }
+  async function loadPins(id) {
+    try { var d = await api('/api/project/' + id + '/pinned-clips'); S.pins[id] = (d.pinned_clips || []).map(function (c) { return c.id; }); LS.set('pins', S.pins); if (S.cur === id || S.cur === ALL) renderTracks(); }
+    catch (e) { log('pins failed', id, e.message); }
+  }
 
   /* ---- Explore: Suno's public feeds, and any public playlist ---- */
   async function loadExplore() {
@@ -305,7 +311,7 @@
     el.scrollTop = scroll;
     var tq = $('#sdl-tq'); if (tq) tq.oninput = function () { S.tQ = tq.value; var p = tq.selectionStart; renderTracks(); var n = $('#sdl-tq'); n.focus(); n.setSelectionRange(p, p); };
   }
-  function save() { numsCache = {}; LS.set('ws', S.ws); LS.set('clips', S.clips); LS.set('markers', S.markers); }
+  function save() { numsCache = {}; LS.set('ws', S.ws); LS.set('clips', S.clips); LS.set('markers', S.markers); LS.set('pins', S.pins); }
 
   async function sync(force) {
     if (S.syncing) return; S.syncing = true; S.err = ''; renderStatus();
@@ -325,12 +331,13 @@
       todo.sort(function (a, b) { return (b.id === S.cur) - (a.id === S.cur); });
       for (var i = 0; i < todo.length; i++) {
         var w = todo[i];
-        try { S.clips[w.id] = await fetchClips(w.id); S.markers[w.id] = w.marker; } catch (e) { log('workspace failed', w.name, e.message); }
+        try { S.clips[w.id] = await fetchClips(w.id); S.markers[w.id] = w.marker; if (w.id !== S.cur) await loadPins(w.id); } catch (e) { log('workspace failed', w.name, e.message); }
         S.syncInfo = (i + 1) + '/' + todo.length; renderStatus();
         if (w.id === S.cur) renderTracks();
         if (i % 5 === 4) { renderWs(); save(); }
       }
       save(); renderWs(); renderTracks();
+      if (S.cur !== ALL && ids[S.cur]) loadPins(S.cur);
     } catch (e) { S.err = '' + (e.message || e); log('sync error', S.err); }
     S.syncing = false; S.syncInfo = ''; renderStatus(); log('sync done', S.ws.length, 'workspaces');
   }
@@ -678,13 +685,20 @@
     base.forEach(function (c) { c.no = c.ws ? nums(c.ws.id)[c.id] : 0; });
     var out = base.filter(function (c) {
       if (S.filter === 'fav' && !c.liked) return false;
+      if (S.filter === 'pin' && !isPinned(c)) return false;
       return !q || norm(c.title).indexOf(q) >= 0 || norm(c.tags).indexOf(q) >= 0 || (S.cur === ALL && c.ws && norm(c.ws.name).indexOf(q) >= 0);
     });
     var by = {
       new: function (a, b) { return b.at.localeCompare(a.at); }, old: function (a, b) { return a.at.localeCompare(b.at); },
       az: function (a, b) { return collator.compare(a.title, b.title); }, long: function (a, b) { return (b.d || 0) - (a.d || 0); }
     }[S.sort];
-    return by ? out.sort(by) : out;
+    if (by) out.sort(by);
+    // pinned tracks on top of their workspace (in "All tracks", only when grouped by workspace)
+    if (S.cur !== ALL || S.sort === 'no') {
+      out.forEach(function (c, i) { c._i = i; c._p = isPinned(c) ? 0 : 1; });
+      out.sort(function (a, b) { return (S.cur === ALL && a.ws !== b.ws ? a._i - b._i : a._p - b._p) || a._i - b._i; });
+    }
+    return out;
   }
   function selList() { var out = []; for (var k in S.clips) S.clips[k].forEach(function (c) { if (S.sel[c.id]) out.push(c); }); return out; }
   function renderTracks() {
@@ -707,9 +721,10 @@
       (w.all ? '' : '<button class="sdl-ghost danger" data-act="wsdelete" title="' + tr("Mettre l\'espace à la corbeille Suno", "Send the workspace to Suno's trash") + '">🗑</button>') + '</div></div></div>' +
       '<div class="sdl-tools"><input class="sdl-tq" id="sdl-tq" placeholder="' + tr("Rechercher un titre, un style…", "Search a title, a style…") + '" value="' + esc(S.tQ) + '">' +
       '<button class="sdl-chip' + (S.filter === 'all' ? ' on' : '') + '" data-filter="all">' + tr("Tous", "All") + '</button><button class="sdl-chip' + (S.filter === 'fav' ? ' on' : '') + '" data-filter="fav">♥ ' + tr("Favoris", "Favorites") + '</button>' +
+      '<button class="sdl-chip' + (S.filter === 'pin' ? ' on' : '') + '" data-filter="pin">📌 ' + tr("Épinglés", "Pinned") + '</button>' +
       '<span class="sdl-muted" style="margin-left:8px">' + tr('Tri', 'Sort') + '</span>' + [['no', 'N°'], ['new', tr('Récents', 'Newest')], ['old', tr('Anciens', 'Oldest')], ['az', 'A → Z'], ['long', tr('Durée', 'Length')]].map(function (x) { return '<button class="sdl-chip' + (S.sort === x[0] ? ' on' : '') + '" data-sort="' + x[0] + '">' + x[1] + '</button>'; }).join('') +
       '<button class="sdl-chip" data-act="selall" style="margin-left:auto">☑ ' + tr("Tout sélectionner", "Select all") + '</button></div>' +
-      (sel.length ? '<div class="sdl-selbar"><b>' + pl(sel.length, 'sélectionné', 'sélectionnés', 'selected', 'selected') + '</b><span class="sp"></span><button data-act="bmove">📁 ' + tr("Déplacer", "Move") + '</button><button data-act="bclean">✨ ' + tr("Nettoyer les titres", "Clean titles") + '</button><button data-act="bdelete">🗑 ' + tr("Supprimer", "Delete") + '</button><button data-act="bnone">✕</button></div>' : '') +
+      (sel.length ? '<div class="sdl-selbar"><b>' + pl(sel.length, 'sélectionné', 'sélectionnés', 'selected', 'selected') + '</b><span class="sp"></span><button data-act="bmove">📁 ' + tr("Déplacer", "Move") + '</button><button data-act="bpin">📌 ' + (sel.every(function (c) { return isPinned(c); }) ? tr("Désépingler", "Unpin") : tr("Épingler", "Pin")) + '</button><button data-act="bclean">✨ ' + tr("Nettoyer les titres", "Clean titles") + '</button><button data-act="bdelete">🗑 ' + tr("Supprimer", "Delete") + '</button><button data-act="bnone">✕</button></div>' : '') +
       '<div class="sdl-tracks' + (sel.length ? ' sdl-anysel' : '') + '">' + (cs.length ? cs.slice(0, S.limit || 400).map(function (c, i) {
         var on = S.playing && S.playing.id === c.id, head = '';
         if (w.all && S.sort === 'no' && (i === 0 || cs[i - 1].ws !== c.ws)) head = '<div class="sdl-grp" data-ws="' + esc(c.ws.id) + '">' + esc(c.ws.name) + ' <span class="sdl-muted">· ' + (S.clips[c.ws.id] || []).length + '</span></div>';
@@ -717,7 +732,7 @@
           '<input type="checkbox" data-selid="' + c.id + '"' + (S.sel[c.id] ? ' checked' : '') + '>' +
           '<span class="no">' + (on ? (S.loading ? '<span class="sdl-spin">⟳</span>' : '♪') : String(c.no).padStart(3, '0')) + '</span>' +
           (c.img ? '<img loading="lazy" src="' + esc(c.img) + '">' : '<span></span>') +
-          '<span style="min-width:0"><div class="tt">' + (o[c.id] ? '<span class="sdl-star">★ </span>' : '') + esc(c.title) + '</div><div class="tg">' + (w.all && S.sort !== 'no' && c.ws ? '<b>' + esc(c.ws.name) + '</b> · ' : '') + esc(c.tags) + '</div></span>' +
+          '<span style="min-width:0"><div class="tt">' + (isPinned(c) ? '<span title="' + tr('Épinglé', 'Pinned') + '">📌 </span>' : '') + (o[c.id] ? '<span class="sdl-star">★ </span>' : '') + esc(c.title) + '</div><div class="tg">' + (w.all && S.sort !== 'no' && c.ws ? '<b>' + esc(c.ws.name) + '</b> · ' : '') + esc(c.tags) + '</div></span>' +
           '<span class="dt" title="' + esc(fdate(c.at, true)) + '">' + esc(fdate(c.at)) + '</span>' +
           '<button class="lk' + (c.liked ? '' : ' off') + '" data-like="' + c.id + '" title="' + tr("Favori", "Favorite") + '">' + (c.liked ? '♥' : '♡') + '</button><span class="du">' + fmt(c.d) + '</span>' +
           '<button class="dots" data-menu="' + c.id + '" title="Actions">⋯</button></div>';
@@ -771,6 +786,20 @@
     var want = !c.liked;
     try { await write('/api/gen/' + c.id + '/update_reaction_type/', { reaction: want ? 'LIKE' : null }); c.liked = want; refreshAll(); }
     catch (e) { toast(tr('Suno a refusé : ', 'Suno refused: ') + e.message, 6000); }
+  }
+  // Same call as suno.com's "Pin clip to workspace" button, one call per workspace.
+  async function setPinned(cs, want) {
+    var byWs = {}; cs.forEach(function (c) { var w = wsOf(c.id); if (w && isPinned(c, w) !== want) (byWs[w.id] = byWs[w.id] || []).push(c.id); });
+    var n = 0, err = null;
+    for (var wid in byWs) {
+      var ids = byWs[wid];
+      try { await write('/api/project/' + wid + '/clips', { update_type: 'pinned', metadata: { clip_ids: ids, pinned: want } }); }
+      catch (e) { err = e; break; }
+      var rest = (S.pins[wid] || []).filter(function (id) { return ids.indexOf(id) < 0; });
+      S.pins[wid] = want ? ids.concat(rest) : rest; n += ids.length;
+    }
+    refreshAll();
+    toast(err ? tr('Suno a refusé : ', 'Suno refused: ') + err.message : want ? tr(pl(n, 'titre épinglé', 'titres épinglés', '', ''), pl(n, 'track', 'tracks', 'track', 'tracks') + ' pinned') : tr(pl(n, 'titre désépinglé', 'titres désépinglés', '', ''), pl(n, 'track', 'tracks', 'track', 'tracks') + ' unpinned'), 5000);
   }
   function deleteTracks(cs) {
     modal(cs.length > 1 ? tr('Supprimer ' + cs.length + ' titres ?', 'Delete ' + cs.length + ' tracks?') : tr('Supprimer « ' + cs[0].title + ' » ?', 'Delete "' + cs[0].title + '"?'),
@@ -883,6 +912,7 @@
       ['✏️ ' + tr('Renommer', 'Rename'), function () { renameTrack(c); }],
       cleanTitle(c.title) !== c.title ? ['✨ ' + tr('Nettoyer le titre', 'Clean the title'), function () { cleanTitles([c]); }] : null,
       [c.liked ? '♡ ' + tr('Retirer des favoris', 'Remove from favorites') : '♥ ' + tr('Ajouter aux favoris', 'Add to favorites'), function () { toggleLike(c); }],
+      [isPinned(c) ? '📌 ' + tr('Désépingler', 'Unpin') : '📌 ' + tr('Épingler en haut de l\'espace', 'Pin to the top of the workspace'), function () { setPinned([c], !isPinned(c)); }],
       ['📁 ' + tr('Déplacer vers…', 'Move to…'), function () { moveTracks([c]); }],
       ['↗ ' + tr('Voir sur Suno', 'See on Suno'), function () { show(false); if (window.next && window.next.router) window.next.router.push('/song/' + c.id); }],
       ['🗑 ' + tr('Supprimer', 'Delete'), function () { deleteTracks([c]); }, 'danger']
@@ -909,7 +939,8 @@
       e.preventDefault();
       if (ws.dataset.ws === EXP || ws.dataset.ws === CRE) return openView(ws.dataset.ws);
       S.cur = ws.dataset.ws; S.tQ = ''; S.filter = 'all'; S.limit = 400; LS.set('cur', S.cur); renderWs(); renderTracks(); $('#sdl-mainin').scrollTop = 0;
-      if (S.cur !== ALL && !S.clips[S.cur]) { var id = S.cur; fetchClips(id).then(function (cs) { S.clips[id] = cs; save(); renderTracks(); renderWs(); }); } return;
+      if (S.cur !== ALL && !S.clips[S.cur]) { var id = S.cur; fetchClips(id).then(function (cs) { S.clips[id] = cs; save(); renderTracks(); renderWs(); }); }
+      if (S.cur !== ALL) loadPins(S.cur); return;
     }
     var so = cl('[data-wsort]'); if (so) { S.wsSort = so.dataset.wsort; LS.set('wsSort', S.wsSort); renderWs(); return; }
     var fi = cl('[data-filter]'); if (fi) { S.filter = fi.dataset.filter; renderTracks(); return; }
@@ -931,6 +962,7 @@
         case 'selall': vc.forEach(function (c) { S.sel[c.id] = true; }); return renderTracks();
         case 'bnone': S.sel = {}; return renderTracks();
         case 'bmove': return moveTracks(selList());
+        case 'bpin': var sl = selList(); return setPinned(sl, !sl.every(function (c) { return isPinned(c); }));
         case 'bdelete': return deleteTracks(selList());
         case 'bclean': return cleanTitles(selList());
         case 'more': S.limit = (S.limit || 400) + 400; return renderTracks();
